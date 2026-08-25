@@ -81,3 +81,13 @@ Tried `--scope=global`, `--scope global`, and `-y ... --scope=global --force` in
 **Why:** Unclear — possibly a version mismatch between the published npm CLI and the scope-handling logic, or a detection heuristic that overrides the flag when run inside a directory Claude Code already recognizes as a project. Not worth debugging further per-session.
 
 **How to apply:** Don't loop retrying flag variants. Let it install into the project as it will, then move the result once: `mkdir -p ~/.claude/skills && mv .claude/skills/impeccable ~/.claude/skills/impeccable && rmdir .claude/skills`. See [decisions.md — D8](decisions.md#d8-install-impeccable-once-globally--not-per-project) and [operations.md — Project Setup](operations.md#project-setup) for the standing policy this produced (install once, globally, per machine).
+
+---
+
+## F9: Unlinked/Manual Migration Tools Require Explicit User Confirmation Before Treating a Schema Change as Live
+
+When a project's migration tooling isn't linked/automated (no CLI access to run migrations directly against the DB — e.g. a Supabase project without `supabase link`, or any project where migrations are applied by hand via a dashboard SQL editor), writing a migration file to the repo does NOT mean it has been applied. The user has to manually run it and confirm before the schema change is real.
+
+**Why:** Diagnosing a bug while wrongly assuming an unconfirmed migration already took effect sends the investigation sideways — queries return stale results, symptoms don't match the "should be fixed" state, and time gets wasted re-deriving what was already known before the assumption was made.
+
+**How to apply:** After writing any migration file for a project without linked/automated migration tooling, explicitly tell the user it needs to be run manually and wait for their confirmation (a short "ran it" is enough) before querying live data or reasoning about behavior that depends on the new schema.
