@@ -228,6 +228,16 @@ const redis = new Redis(process.env.REDIS_URL)
 new Queue('pdf', { connection: redis })
 ```
 
+### Generating brand assets (SVG + PNG) in Node — use resvg's text engine, not path-outlining
+
+For programmatic logo/moodboard/icon generation (`opentype.js` + `@resvg/resvg-js` — both bundle native binaries, no system libs like librsvg/cairo needed):
+
+- **Render text with resvg's native text engine, not by outlining glyphs to `<path>`.** Outlining text with opentype (`font.getPath()` / `charToGlyph().getPath()` → `<path d>`) hits resvg quirks that silently **truncate long `d` attributes and drop individual glyphs** — producing garbled words with no error. Instead emit `<text>` elements and pass the TTFs to resvg: `new Resvg(svg, { font: { fontFiles: [...ttfPaths], loadSystemFonts: false } })`. resvg's mature text engine renders every glyph correctly.
+- **For a portable SVG** (renders in browsers/design tools without the fonts installed), also embed the fonts in the SVG as base64 `@font-face` in a `<defs><style>` block. Then the same file works both ways: browsers use the embedded `@font-face`, resvg uses `fontFiles`.
+- **opentype.js is still useful for measuring** advance widths (layout math) and for a *single short* outlined wordmark (e.g. a 5-letter logo, which outlines fine) — the truncation/drop problem only bites at scale (many/long text runs). If you must outline, note `opentype.parse(buf)` (not the deprecated `loadSync`), slice the Buffer to a real ArrayBuffer, and neutralize GSUB (`font.tables.gsub = undefined`) to avoid ccmp-ligature throws on some fonts.
+
+**How to apply:** any "generate our logo/social-card/icon set as SVG+PNG" task — reach for `<text>` + resvg `fontFiles` from the start; don't burn iterations debugging dropped glyphs from path-outlining.
+
 ---
 
 ## Availability Enforcement (Transactional Inventory)
@@ -256,6 +266,86 @@ Catch the thrown error outside the transaction and return a `409 Conflict` respo
 
 ---
 
+## Feature Gating
+
+### The "Never-Wired Gate" Anti-Pattern
+
+A boolean column/flag designed to gate a feature (e.g. `is_verified`, `is_liveness_verified`, `has_completed_kyc`) that defaults to the blocking value with no real path to the unblocking value — because the feature meant to flip it (a verification flow, an onboarding step) was never actually built — silently breaks the gated feature for **100% of real users**, not just an edge case.
+
+This is especially dangerous when the gate is checked from the *candidate* side of a matching/discovery/search query rather than the *viewer* side: it makes every genuine record invisible to *every* viewer, not just one pairing. The resulting symptom is confusing — "user A can't see user B" looks like a pairwise bug (mismatched filters, a block, already-actioned), when the actual cause is a global, one-sided filter that predates any of those users.
+
+**Diagnostic tell:** if more than one independent viewer reports the same record as missing/invisible, suspect a candidate-side flag or filter before a pairwise interaction bug. Check what gates the *listed* side of the query, not just the *viewing* side.
+
+**How to apply:** when auditing a "nothing shows up" or "X can't see Y" bug in any query with a candidate-side filter, list every column that filter reads and ask, for each one: "is there a real, currently-working path for this to become true, or was it designed for a feature that doesn't exist yet?" If the latter, that's very likely the actual bug, and the fix is either building the missing feature or making a deliberate, tracked, temporary decision to relax the gate (see D9).
+
+---
+
+## Mobile
+
+### iOS Simulator Ships a Fixed Default GPS Location
+
+Never assume a "candidates too far away" / "no one shows up nearby" bug is real geo/distance logic before checking the actual stored coordinates. Absent an explicit custom location (Xcode: Debug → Simulate Location; Simulator app: Features → Location), iOS Simulator reports a fixed default fix: **37.785834, -122.406417** (San Francisco). A test account run in Simulator without setting a custom location will silently report itself thousands of km from real devices testing elsewhere — producing a bug that looks geo/radius-related but is actually simulator test hygiene.
+
+**How to apply:** before debugging a proximity/distance/discovery-radius bug, query the raw stored lat/lng for the accounts involved and check for this exact value (or any other suspiciously round/default-looking coordinate, e.g. `0, 0` "null island") before assuming the matching logic itself is wrong.
+
+### Expo CNG: native-asset & config changes need `expo prebuild`, not just a rebuild
+
+On a Continuous-Native-Generation Expo project (`ios/`/`android/` gitignored, regenerated from `app.json` + assets), changing anything that gets **baked into the native project** — the app icon, splash, `app.json` config, adding/removing a native module — does NOT take effect from a plain `xcodebuild`/`gradle` rebuild. Those native folders only re-sync when `npx expo prebuild` runs. Symptom seen: swapped the app-icon PNGs + edited `app.json`, rebuilt with `xcodebuild`, and the icon stayed stale/blank (the `AppIcon.appiconset/Contents.json` had no `filename` entry at all) — because the asset catalog was last synced at an earlier prebuild.
+
+The distinction that explains what updates vs. doesn't:
+- **Runtime-loaded assets** (a bundled video/image `require`'d into the JS, the JS bundle itself) — picked up on any rebuild, no prebuild needed. (This is why a video swap "just worked" while the icon didn't.)
+- **Build-time-baked assets** (app icon asset catalog, splash, Info.plist/manifest from `app.json`, native module linking) — need `expo prebuild` first.
+
+**How to apply:** after changing the icon, splash, `app.json`, or native deps, run `npx expo prebuild --clean -p ios` (or android) BEFORE the compile, and verify the asset actually landed (e.g. open `ios/<App>/Images.xcassets/AppIcon.appiconset/` — there should be a real PNG referenced by `Contents.json`, not just a bare size entry).
+
+### iOS on-device install without the flaky "developer disk image" mount
+
+Building with a device-targeted destination (`xcodebuild -destination "id=<UDID>"`) requires Xcode to mount the developer disk image on the phone first — which fails intermittently on a wireless/loosely-paired device with `error: The developer disk image could not be mounted on this device` (exit 70), and is not a code problem. Reliable workaround: build for a **generic destination** and install the finished `.app` separately, which skips the DDI mount:
+
+```bash
+xcodebuild -workspace App.xcworkspace -scheme App -configuration Release \
+  -destination "generic/platform=iOS" -derivedDataPath ios/build \
+  -allowProvisioningUpdates DEVELOPMENT_TEAM=<TEAM> CODE_SIGN_STYLE=Automatic build
+xcrun devicectl device install app --device <UDID> \
+  ios/build/Build/Products/Release-iphoneos/App.app
+```
+
+Related device-connection diagnostics (a locked or Wi-Fi-only phone is the usual cause of install failures):
+- `xcrun devicectl list devices` — the tool that actually matters for install; `available` = good to go, even if `xctrace list devices` shows the phone as offline.
+- **`ioreg -p IOUSB -w0 | grep -i iphone` sees the device over USB even when `system_profiler SPUSBDataType` doesn't** — so `ioreg` finding it means the cable/port are fine and the issue is pairing/trust, not hardware.
+- "Trust This Computer?" never appearing: iOS defers that prompt until the phone is **unlocked while connected** — unplug, unlock, replug. If still stuck, `sudo rm -rf /var/db/lockdown/*` clears the Mac's cached pairing (safe/reversible; only the pairing cache, no device data) then replug unlocked.
+
+---
+
+## Internationalization (i18n)
+
+### Keep Canonical/Matched Values Separate From Their Translated Display
+
+When a value is both (a) stored and matched/compared across records — e.g. a multi-select tag like "interests" used for a shared-interest overlap calculation, or an enum used in a `WHERE` clause — and (b) shown to users, translate only at the render boundary via a small key-lookup helper, and never let the stored/compared value itself change with locale.
+
+Concrete pattern:
+```typescript
+// Canonical values stay in English (or whatever the original app-default
+// locale was) at the data layer — never translated, never re-keyed.
+const HOBBY_OPTIONS = ["coffee", "hiking", "board games", ...];
+
+// Deterministic slug for the lookup key — spaces/punctuation only, no
+// external mapping table to keep in sync.
+function hobbyTranslationKey(value: string): string {
+  return value.replace(/\s+/g, "_");
+}
+
+// At every render site: translation key first, raw value as the i18n
+// fallback default (so an unmapped/new value never renders blank).
+<Chip label={t(`hobbies_catalog.${hobbyTranslationKey(hobby)}`, hobby)} />
+```
+
+**Why:** translating the stored value directly breaks cross-record matching/comparison the moment two records are on different locales (e.g. two users' `hobbies` arrays would stop intersecting once one of them is stored translated). A naive full retrofit also requires hunting down every display site by hand; the lookup-helper pattern makes each site a one-line change and keeps the data layer locale-agnostic permanently, not just at first translation pass.
+
+**How to apply:** before adding a second locale to any app, audit every stored value used in a comparison, filter, or match — not just ones with obvious display text — and route its display through this pattern instead of translating in place.
+
+---
+
 ## Anti-Patterns to Avoid
 
 | Anti-pattern | Why | Do instead |
@@ -266,4 +356,6 @@ Catch the thrown error outside the transaction and return a `409 Conflict` respo
 | Synchronous PDF/email in request handler | Blocks event loop | BullMQ worker |
 | Prisma middleware as sole tenant guard | Bypassable by raw queries | RLS + explicit scoping |
 | Committing secrets to git | Irreversible leak | Env vars + secret manager |
-| i18n as a retrofit | Requires extracting all strings | Scaffold i18n infrastructure early |
+| i18n as a retrofit | Requires extracting all strings | Scaffold i18n infrastructure early; keep matched/stored values locale-agnostic (see i18n section above) |
+| Translating a stored/matched value in place | Breaks cross-record comparison across locales | Translate only at render via a key-lookup helper |
+| Never-wired gate (flag defaults blocking, unblocking feature never built) | Silently breaks the feature for 100% of users, not an edge case | Audit candidate-side filters first when "nothing shows up"; see Feature Gating section above |
