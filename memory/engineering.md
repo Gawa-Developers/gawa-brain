@@ -228,6 +228,16 @@ const redis = new Redis(process.env.REDIS_URL)
 new Queue('pdf', { connection: redis })
 ```
 
+### Generating brand assets (SVG + PNG) in Node — use resvg's text engine, not path-outlining
+
+For programmatic logo/moodboard/icon generation (`opentype.js` + `@resvg/resvg-js` — both bundle native binaries, no system libs like librsvg/cairo needed):
+
+- **Render text with resvg's native text engine, not by outlining glyphs to `<path>`.** Outlining text with opentype (`font.getPath()` / `charToGlyph().getPath()` → `<path d>`) hits resvg quirks that silently **truncate long `d` attributes and drop individual glyphs** — producing garbled words with no error. Instead emit `<text>` elements and pass the TTFs to resvg: `new Resvg(svg, { font: { fontFiles: [...ttfPaths], loadSystemFonts: false } })`. resvg's mature text engine renders every glyph correctly.
+- **For a portable SVG** (renders in browsers/design tools without the fonts installed), also embed the fonts in the SVG as base64 `@font-face` in a `<defs><style>` block. Then the same file works both ways: browsers use the embedded `@font-face`, resvg uses `fontFiles`.
+- **opentype.js is still useful for measuring** advance widths (layout math) and for a *single short* outlined wordmark (e.g. a 5-letter logo, which outlines fine) — the truncation/drop problem only bites at scale (many/long text runs). If you must outline, note `opentype.parse(buf)` (not the deprecated `loadSync`), slice the Buffer to a real ArrayBuffer, and neutralize GSUB (`font.tables.gsub = undefined`) to avoid ccmp-ligature throws on some fonts.
+
+**How to apply:** any "generate our logo/social-card/icon set as SVG+PNG" task — reach for `<text>` + resvg `fontFiles` from the start; don't burn iterations debugging dropped glyphs from path-outlining.
+
 ---
 
 ## Availability Enforcement (Transactional Inventory)
@@ -277,6 +287,33 @@ This is especially dangerous when the gate is checked from the *candidate* side 
 Never assume a "candidates too far away" / "no one shows up nearby" bug is real geo/distance logic before checking the actual stored coordinates. Absent an explicit custom location (Xcode: Debug → Simulate Location; Simulator app: Features → Location), iOS Simulator reports a fixed default fix: **37.785834, -122.406417** (San Francisco). A test account run in Simulator without setting a custom location will silently report itself thousands of km from real devices testing elsewhere — producing a bug that looks geo/radius-related but is actually simulator test hygiene.
 
 **How to apply:** before debugging a proximity/distance/discovery-radius bug, query the raw stored lat/lng for the accounts involved and check for this exact value (or any other suspiciously round/default-looking coordinate, e.g. `0, 0` "null island") before assuming the matching logic itself is wrong.
+
+### Expo CNG: native-asset & config changes need `expo prebuild`, not just a rebuild
+
+On a Continuous-Native-Generation Expo project (`ios/`/`android/` gitignored, regenerated from `app.json` + assets), changing anything that gets **baked into the native project** — the app icon, splash, `app.json` config, adding/removing a native module — does NOT take effect from a plain `xcodebuild`/`gradle` rebuild. Those native folders only re-sync when `npx expo prebuild` runs. Symptom seen: swapped the app-icon PNGs + edited `app.json`, rebuilt with `xcodebuild`, and the icon stayed stale/blank (the `AppIcon.appiconset/Contents.json` had no `filename` entry at all) — because the asset catalog was last synced at an earlier prebuild.
+
+The distinction that explains what updates vs. doesn't:
+- **Runtime-loaded assets** (a bundled video/image `require`'d into the JS, the JS bundle itself) — picked up on any rebuild, no prebuild needed. (This is why a video swap "just worked" while the icon didn't.)
+- **Build-time-baked assets** (app icon asset catalog, splash, Info.plist/manifest from `app.json`, native module linking) — need `expo prebuild` first.
+
+**How to apply:** after changing the icon, splash, `app.json`, or native deps, run `npx expo prebuild --clean -p ios` (or android) BEFORE the compile, and verify the asset actually landed (e.g. open `ios/<App>/Images.xcassets/AppIcon.appiconset/` — there should be a real PNG referenced by `Contents.json`, not just a bare size entry).
+
+### iOS on-device install without the flaky "developer disk image" mount
+
+Building with a device-targeted destination (`xcodebuild -destination "id=<UDID>"`) requires Xcode to mount the developer disk image on the phone first — which fails intermittently on a wireless/loosely-paired device with `error: The developer disk image could not be mounted on this device` (exit 70), and is not a code problem. Reliable workaround: build for a **generic destination** and install the finished `.app` separately, which skips the DDI mount:
+
+```bash
+xcodebuild -workspace App.xcworkspace -scheme App -configuration Release \
+  -destination "generic/platform=iOS" -derivedDataPath ios/build \
+  -allowProvisioningUpdates DEVELOPMENT_TEAM=<TEAM> CODE_SIGN_STYLE=Automatic build
+xcrun devicectl device install app --device <UDID> \
+  ios/build/Build/Products/Release-iphoneos/App.app
+```
+
+Related device-connection diagnostics (a locked or Wi-Fi-only phone is the usual cause of install failures):
+- `xcrun devicectl list devices` — the tool that actually matters for install; `available` = good to go, even if `xctrace list devices` shows the phone as offline.
+- **`ioreg -p IOUSB -w0 | grep -i iphone` sees the device over USB even when `system_profiler SPUSBDataType` doesn't** — so `ioreg` finding it means the cable/port are fine and the issue is pairing/trust, not hardware.
+- "Trust This Computer?" never appearing: iOS defers that prompt until the phone is **unlocked while connected** — unplug, unlock, replug. If still stuck, `sudo rm -rf /var/db/lockdown/*` clears the Mac's cached pairing (safe/reversible; only the pairing cache, no device data) then replug unlocked.
 
 ---
 
